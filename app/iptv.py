@@ -78,56 +78,6 @@ def iter_m3u(path: Path) -> Iterator[dict]:
                 pending_group = None
 
 
-async def _download_to_file(url: str, destination: Path) -> None:
-    headers = {'User-Agent': 'IPTV-Merge-Manager/0.5.0'}
-    timeout = httpx.Timeout(90.0, connect=20.0)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    tmp = destination.with_suffix(destination.suffix + '.download')
-    async with httpx.AsyncClient(follow_redirects=True, timeout=timeout, headers=headers) as client:
-        async with client.stream('GET', url) as response:
-            response.raise_for_status()
-            with tmp.open('wb') as fh:
-                async for chunk in response.aiter_bytes(CHUNK_SIZE):
-                    fh.write(chunk)
-    os.replace(tmp, destination)
-
-
-def _copy_file_streaming(source: Path, destination: Path) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    tmp = destination.with_suffix(destination.suffix + '.copy')
-    with source.open('rb') as src, tmp.open('wb') as dst:
-        shutil.copyfileobj(src, dst, length=CHUNK_SIZE)
-    os.replace(tmp, destination)
-
-
-def _decompress_gzip_file(source: Path, destination: Path) -> None:
-    tmp = destination.with_suffix(destination.suffix + '.unpack')
-    with gzip.open(source, 'rb') as src, tmp.open('wb') as dst:
-        shutil.copyfileobj(src, dst, length=CHUNK_SIZE)
-    os.replace(tmp, destination)
-
-
-async def materialize_source(kind: str, value: str, destination: Path, is_xml: bool = False) -> None:
-    """Materialize sources through disk, never response.content/read_bytes()."""
-    raw = destination.with_suffix(destination.suffix + '.raw') if is_xml else destination
-    if kind == 'url':
-        await _download_to_file(value, raw)
-    else:
-        src = Path(value)
-        if not src.exists():
-            raise FileNotFoundError(f'Uploaded source file no longer exists: {src}')
-        _copy_file_streaming(src, raw)
-
-    if is_xml:
-        with raw.open('rb') as fh:
-            magic = fh.read(2)
-        if magic == b'\x1f\x8b':
-            _decompress_gzip_file(raw, destination)
-            raw.unlink(missing_ok=True)
-        elif raw != destination:
-            os.replace(raw, destination)
-
-
 def _clear_element(elem: etree._Element) -> None:
     elem.clear()
     parent = elem.getparent()
