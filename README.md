@@ -103,6 +103,7 @@ Existing v0.4.x SQLite databases can be reused. Extra playback/stabilizer column
 - Persistent SQLite channel catalog and lineup
 - Individual channel selection
 - Per-source Manual / Include All (Sync) automatic channel selection
+- Per-source Manual / Include All (Sync) automatic channel selection
 - Search, source filtering, and group filtering
 - Drag-and-drop master lineup ordering
 - Manual channel numbers

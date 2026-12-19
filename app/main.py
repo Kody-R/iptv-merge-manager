@@ -12,6 +12,7 @@ import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -113,6 +114,10 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title='IPTV Merge Manager', version='0.5.4', lifespan=lifespan)
 app.mount('/static', StaticFiles(directory=APP_DIR / 'static'), name='static')
 templates = Jinja2Templates(directory=APP_DIR / 'templates')
+
+
+class SourceModePatch(BaseModel):
+    selection_mode: Literal['manual', 'all']
 
 
 class SourceModePatch(BaseModel):
@@ -279,6 +284,7 @@ async def add_source(
     name: str = Form(...), m3u_url: str | None = Form(None), xml_url: str | None = Form(None),
     m3u_file: UploadFile | None = File(None), xml_file: UploadFile | None = File(None),
     selection_mode: Literal['manual', 'all'] = Form('manual'),
+    selection_mode: Literal['manual', 'all'] = Form('manual'),
 ):
     name = name.strip(); m3u_url = (m3u_url or '').strip() or None; xml_url = (xml_url or '').strip() or None
     if m3u_file and not m3u_file.filename: m3u_file = None
@@ -300,6 +306,7 @@ async def add_source(
     elif xml_url:
         xk, xv = 'url', xml_url
     with connect() as c:
+        sid = c.execute('INSERT INTO sources(name,m3u_kind,m3u_value,xml_kind,xml_value,selection_mode) VALUES(?,?,?,?,?,?)', (name, mk, mv, xk, xv, selection_mode)).lastrowid
         sid = c.execute('INSERT INTO sources(name,m3u_kind,m3u_value,xml_kind,xml_value,selection_mode) VALUES(?,?,?,?,?,?)', (name, mk, mv, xk, xv, selection_mode)).lastrowid
     try:
         async with refresh_lock:

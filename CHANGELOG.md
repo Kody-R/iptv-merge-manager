@@ -41,7 +41,6 @@
 - Preserves v0.5.0's low-memory worker, original-stream URL output, backup/restore, and refresh safety.
 - Removes accidentally bundled, unused pre-Core proxy/stabilizer modules and obsolete tests.
 
-
 ## v0.5.0 Core
 
 Scope-simplification release:
