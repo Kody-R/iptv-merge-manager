@@ -10,3 +10,4 @@ data/*
 !data/.gitkeep
 output/*
 !output/.gitkeep
+.pytest_cache

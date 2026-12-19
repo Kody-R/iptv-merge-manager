@@ -1,0 +1,67 @@
+{
+  "channels": 245,
+  "programmes": 61250,
+  "xml_bytes": 11109991,
+  "first_refresh": {
+    "sec": 0.63,
+    "rss_kib": 223496,
+    "result": {
+      "source_id": 1,
+      "status": "ok",
+      "channel_count": 245,
+      "new": 245,
+      "removed": 0,
+      "changed": 0,
+      "epg_channels": 245,
+      "auto_included": 245,
+      "auto_numbered": 245,
+      "m3u_state": "updated",
+      "xml_state": "updated",
+      "feeds_skipped": 0,
+      "downloaded_bytes": 0,
+      "forced": false
+    }
+  },
+  "first_generation": {
+    "sec": 0.606,
+    "rss_kib": 127180,
+    "result": {
+      "m3u_channels": 245,
+      "m3u_state": "regenerated",
+      "xml_channels": 245,
+      "xml_state": "regenerated",
+      "programmes": 61250
+    }
+  },
+  "unchanged_refresh": {
+    "sec": 0.117,
+    "rss_kib": 29624,
+    "result": {
+      "source_id": 1,
+      "status": "ok",
+      "channel_count": 245,
+      "new": 0,
+      "removed": 0,
+      "changed": 0,
+      "epg_channels": 245,
+      "auto_included": 0,
+      "auto_numbered": 0,
+      "m3u_state": "unchanged",
+      "xml_state": "unchanged",
+      "feeds_skipped": 2,
+      "downloaded_bytes": 0,
+      "forced": false
+    }
+  },
+  "skipped_generation": {
+    "sec": 0.124,
+    "rss_kib": 29324,
+    "result": {
+      "m3u_channels": 245,
+      "m3u_state": "skipped",
+      "xml_channels": 245,
+      "xml_state": "skipped",
+      "programmes": 61250
+    }
+  }
+}

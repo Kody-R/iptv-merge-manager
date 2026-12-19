@@ -44,8 +44,8 @@ def epg_suggestions(channel_id: int) -> list[dict]:
 async def main() -> int:
     init_db()
     action = sys.argv[1] if len(sys.argv) > 1 else ''
-    if action == 'generate':
-        result = generate_outputs()
+    if action in ('generate', 'generate-smart'):
+        result = generate_outputs(smart=action == 'generate-smart')
     elif action == 'reindex':
         result = {}
         with connect() as conn:
@@ -56,7 +56,7 @@ async def main() -> int:
                 result[str(sid)] = rebuild_epg_index(sid, path)
     elif action == 'refresh':
         sid = int(sys.argv[2])
-        result = await refresh_source(sid)
+        result = await refresh_source(sid, force='--force' in sys.argv[3:])
         with connect() as conn:
             log = conn.execute('SELECT id FROM refresh_log WHERE source_id=? ORDER BY id DESC LIMIT 1', (sid,)).fetchone()
             if log:

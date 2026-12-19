@@ -11,6 +11,7 @@ import uuid
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -21,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
-from .db import DB_PATH, connect, get_setting, init_db, rows_to_dicts, set_setting
+from .db import DB_PATH, connect, get_setting, init_db, rows_to_dicts, set_setting, sync_include_all
 
 APP_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = APP_DIR.parent
@@ -33,6 +34,7 @@ TZ_NAME = os.getenv('TZ', 'America/New_York')
 REFRESH_HOURS = max(1, int(os.getenv('REFRESH_HOURS', '4')))
 UPLOAD_CHUNK = 256 * 1024
 refresh_lock = asyncio.Lock()
+generation_lock = asyncio.Lock()
 scheduler = AsyncIOScheduler(timezone=ZoneInfo(TZ_NAME))
 
 PROFILES = {
@@ -65,11 +67,14 @@ async def worker_async(action: str, *args: object) -> dict:
     return await asyncio.to_thread(run_worker, action, *args)
 
 
-async def regenerate_outputs() -> dict:
-    return (await worker_async('generate'))['result']
+async def regenerate_outputs(smart: bool = False) -> dict:
+    # Protect the shared atomic-output temporary filenames against simultaneous
+    # web requests. Only one expensive output worker runs at a time.
+    async with generation_lock:
+        return (await worker_async('generate-smart' if smart else 'generate'))['result']
 
 
-async def refresh_all():
+async def refresh_all(force: bool = False):
     async with refresh_lock:
         with connect() as conn:
             ids = [r['id'] for r in conn.execute('SELECT id FROM sources WHERE enabled=1 ORDER BY id')]
@@ -77,11 +82,13 @@ async def refresh_all():
         # Deliberately sequential: only one source/guide is resident in a short-lived worker at a time.
         for sid in ids:
             try:
-                results.append((await worker_async('refresh', sid))['result'])
+                results.append((await worker_async('refresh', sid, *(['--force'] if force else [])))['result'])
             except Exception as exc:
                 results.append({'source_id': sid, 'status': 'error', 'error': str(exc)})
-        output = await regenerate_outputs()
-        return {'sources': results, 'output': output}
+        output = await regenerate_outputs(smart=not force)
+        return {'sources': results, 'output': output,
+                'feeds_skipped':sum(r.get('feeds_skipped',0) for r in results),
+                'downloaded_bytes':sum(r.get('downloaded_bytes',0) for r in results)}
 
 
 @asynccontextmanager
@@ -103,9 +110,13 @@ async def lifespan(app: FastAPI):
     scheduler.shutdown(wait=False)
 
 
-app = FastAPI(title='IPTV Merge Manager', version='0.5.0', lifespan=lifespan)
+app = FastAPI(title='IPTV Merge Manager', version='0.5.4', lifespan=lifespan)
 app.mount('/static', StaticFiles(directory=APP_DIR / 'static'), name='static')
 templates = Jinja2Templates(directory=APP_DIR / 'templates')
+
+
+class SourceModePatch(BaseModel):
+    selection_mode: Literal['manual', 'all']
 
 
 class ChannelPatch(BaseModel):
@@ -197,12 +208,12 @@ async def save_upload(upload: UploadFile, path: Path) -> None:
 
 @app.get('/', response_class=HTMLResponse)
 def index(request: Request):
-    return templates.TemplateResponse('index.html', {'request': request, 'refresh_hours': REFRESH_HOURS})
+    return templates.TemplateResponse(request=request, name='index.html', context={'refresh_hours': REFRESH_HOURS})
 
 
 @app.get('/health')
 def health():
-    return {'status': 'ok', 'version': '0.5.0'}
+    return {'status': 'ok', 'version': '0.5.4'}
 
 
 @app.get('/api/status')
@@ -228,10 +239,13 @@ def status():
         unnumbered = c.execute('SELECT COUNT(*) FROM channels WHERE selected=1 AND is_active=1 AND channel_number IS NULL').fetchone()[0]
         last_peak = c.execute('SELECT peak_rss_kb FROM refresh_log WHERE peak_rss_kb IS NOT NULL ORDER BY id DESC LIMIT 1').fetchone()
     return {
-        'version': '0.5.0', 'timezone': TZ_NAME, 'refresh_hours': REFRESH_HOURS,
+        'version': '0.5.4', 'timezone': TZ_NAME, 'refresh_hours': REFRESH_HOURS,
         'source_count': source_count, 'active_channels': active, 'selected_channels': selected,
         'with_epg': with_epg, 'missing_epg': missing, 'group_count': groups, 'unnumbered': unnumbered,
         'logs': logs, 'resource_profile': profile, 'default_page_size': cfg['page_size'],
+        'optimization': {'recent_feeds_skipped':sum(r.get('feeds_skipped') or 0 for r in logs),
+                         'recent_downloaded_bytes':sum(r.get('downloaded_bytes') or 0 for r in logs),
+                         'recent_checks':len(logs)},
         'memory': {
             'web_rss_kb': _read_proc_kb('VmRSS'),
             'web_peak_kb': _read_proc_kb('VmHWM'),
@@ -264,6 +278,7 @@ def sources():
 async def add_source(
     name: str = Form(...), m3u_url: str | None = Form(None), xml_url: str | None = Form(None),
     m3u_file: UploadFile | None = File(None), xml_file: UploadFile | None = File(None),
+    selection_mode: Literal['manual', 'all'] = Form('manual'),
 ):
     name = name.strip(); m3u_url = (m3u_url or '').strip() or None; xml_url = (xml_url or '').strip() or None
     if m3u_file and not m3u_file.filename: m3u_file = None
@@ -285,14 +300,29 @@ async def add_source(
     elif xml_url:
         xk, xv = 'url', xml_url
     with connect() as c:
-        sid = c.execute('INSERT INTO sources(name,m3u_kind,m3u_value,xml_kind,xml_value) VALUES(?,?,?,?,?)', (name, mk, mv, xk, xv)).lastrowid
+        sid = c.execute('INSERT INTO sources(name,m3u_kind,m3u_value,xml_kind,xml_value,selection_mode) VALUES(?,?,?,?,?,?)', (name, mk, mv, xk, xv, selection_mode)).lastrowid
     try:
         async with refresh_lock:
             r = (await worker_async('refresh', sid))['result']
-            await regenerate_outputs()
+            await regenerate_outputs(smart=True)
         return {'id': sid, 'refresh': r}
     except Exception as exc:
         return {'id': sid, 'refresh': {'status': 'error', 'error': str(exc)}}
+
+
+@app.patch('/api/sources/{sid}/selection-mode')
+async def set_source_mode(sid: int, patch: SourceModePatch):
+    async with refresh_lock:
+        with connect() as c:
+            row = c.execute('SELECT id FROM sources WHERE id=?', (sid,)).fetchone()
+            if not row:
+                raise HTTPException(404, 'Source not found')
+            c.execute('UPDATE sources SET selection_mode=? WHERE id=?', (patch.selection_mode, sid))
+            if patch.selection_mode == 'all':
+                # Use the same source-local insertion rules as automatic refresh.
+                sync_include_all(c, sid)
+        output = await regenerate_outputs()
+    return {'selection_mode': patch.selection_mode, 'output': output}
 
 
 @app.delete('/api/sources/{sid}')
@@ -304,15 +334,15 @@ async def delete_source(sid: int):
 
 
 @app.post('/api/sources/{sid}/refresh')
-async def refresh_one(sid: int):
+async def refresh_one(sid: int, force: bool = False):
     async with refresh_lock:
-        r = (await worker_async('refresh', sid))['result']
-        return {'refresh': r, 'output': await regenerate_outputs()}
+        r = (await worker_async('refresh', sid, *(['--force'] if force else [])))['result']
+        return {'refresh': r, 'output': await regenerate_outputs(smart=not force)}
 
 
 @app.post('/api/refresh')
-async def refresh_everything():
-    return await refresh_all()
+async def refresh_everything(force: bool = False):
+    return await refresh_all(force=force)
 
 
 @app.get('/api/channels')
@@ -477,7 +507,11 @@ async def restore(file: UploadFile = File(...)):
                     if p.is_file(): shutil.copy2(p, UPLOAD_DIR / p.name)
         except zipfile.BadZipFile:
             raise HTTPException(400, 'Invalid backup ZIP')
-    init_db(); await regenerate_outputs(); return {'ok': True}
+    init_db()
+    with connect() as c:
+        c.execute('DELETE FROM source_fingerprints')
+        c.execute('DELETE FROM output_fingerprints')
+    await regenerate_outputs(); return {'ok': True}
 
 
 @app.get('/output/master.m3u')

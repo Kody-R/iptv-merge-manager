@@ -1,7 +1,93 @@
-# IPTV Merge Manager v0.5.0 Core
+# IPTV Merge Manager v0.5.4 Core
 
 A lean self-hosted Docker application focused on the original IPTV Merge Manager job: combine multiple IPTV M3U/M3U8 channel lists and optional XMLTV guides into one curated master lineup and guide.
 
+
+## v0.5.4 — Intelligent Refresh Optimization
+
+Smart refresh checks the M3U and XMLTV feeds independently. Successful cached
+responses have persistent SHA-256 fingerprints and, where available, HTTP ETag
+and Last-Modified validators. A 304 response skips the download body entirely.
+If validators are unsupported, the body is downloaded/copied in bounded chunks
+and compared by SHA-256. XMLTV is fingerprinted after decompression so gzip
+timestamp/compression changes alone do not trigger guide processing.
+
+Unchanged feeds keep their validated cache files and catalog/index rows.
+The master M3U and XMLTV (including gzip) are independently generated only
+when their effective inputs change or an output is missing/modified.
+Include All still enforces selections and numbers even when a source is
+unchanged. Manual channel edits, mode changes and startup continue to regenerate
+outputs as before; startup also retains its existing guide reindex for safety.
+
+- Regular Refresh All, individual Refresh, and scheduled refresh use smart checks.
+- **Force Full Refresh** bypasses validators and fingerprints and rebuilds the
+  feeds and outputs. API: `POST /api/refresh?force=true` or
+  `POST /api/sources/{id}/refresh?force=true`.
+- Source rows and history report processed, unchanged/skipped, HTTP 304/skipped,
+  or not configured. The monitor aggregates skipped feeds and downloaded body
+  bytes from retained recent checks. Downloaded body bytes are decoded HTTP
+  payload bytes; local source file reads are not network downloads.
+- The first successful refresh after upgrading or restoring a backup processes
+  feeds once to establish trustworthy fingerprints.
+- Source check time/history still advance; per-channel `last_seen` is updated
+  only when its playlist is processed.
+- Source validation failures continue to preserve existing validated caches.
+
+No configuration reset is required. SQLite creates two small fingerprint tables
+and additive status/log columns automatically. See
+[UPGRADE-v0.5.4.md](UPGRADE-v0.5.4.md).
+
+## v0.5.3 — Core cleanup
+
+- Removes unused HLS proxy and stream stabilizer modules and the obsolete playback test suites.
+- Keeps the v0.5.2 source-local Include All insertion fix unchanged.
+- Retains legacy database columns and settings without using them for playback.
+- Adds a GitHub Actions Core test gate before Docker publishing and stronger
+  startup and upgrade compatibility tests.
+
+**Upgrade:** Existing v0.5.2 installations need no database migration or reset.
+Keep the persistent `/app/data` and `/app/output` volumes. If you upload into an
+existing GitHub repository, explicitly delete the four retired files listed in
+[UPGRADE-v0.5.3.md](UPGRADE-v0.5.3.md); uploading a new ZIP over an existing
+repository will not remove old files automatically.
+
+## v0.5.2 — Source-local Include All synchronization
+
+Each playlist source can use **Manual** (default for existing sources) or **Include All (Sync)**.
+In Include All mode, every successfully refreshed channel is included in the master M3U.
+New channels are inserted immediately after their source's existing selected channels,
+rather than at the end of the master lineup. For example, if playlist A occupies
+channels 1–41 and B occupies 42–50, one new A channel receives number 42 and
+B shifts to 43–51. The M3U order is updated along with the channel numbers.
+Multiple new channels append in provider discovery order; subsequent refreshes do
+not move or renumber them again.
+
+Numbering starts after the highest selected number in that source (including
+inactive reservations). Assigned numbers at or above the insertion point shift by
+the number of new assignments. Custom number gaps are retained, not compressed.
+A new source without existing selected channels is appended. The order of existing
+channels is preserved; deliberately interleaved or previously scattered playlists
+are not automatically regrouped on upgrade.
+
+Channels missing from the latest successful provider playlist are excluded from
+both master outputs but keep their stored metadata, position and number reservation
+(which may shift to make room for additions to another source). Switching an
+existing source to Include All immediately includes its currently active channels
+using the same insertion rules and regenerates the outputs.
+Switching it back to Manual stops automatic inclusion, but does not deselect the
+channels that were already included.
+
+All three outputs (`master.m3u`, `master.xml`, and `master.xml.gz`) are regenerated
+after each scheduled/manual refresh. XMLTV still requires a matching TVG-ID. To avoid
+misleading output on provider failures, empty or invalid feeds and >50% sudden channel
+losses (for playlists with at least 20 channels) are still rejected. A legitimate
+>50% provider reduction requires deliberately adjusting the safety policy; this
+release does not silently disable that protection.
+
+**Database compatibility:** Keep existing `/app/data` and `/app/output` volumes. No database
+schema change is required from v0.5.1. Older databases still receive the existing
+additive migrations. Back up your data folder before updating. See
+[UPGRADE-v0.5.2.md](UPGRADE-v0.5.2.md).
 
 ## v0.5.0 Core direction
 
@@ -16,6 +102,7 @@ Existing v0.4.x SQLite databases can be reused. Extra playback/stabilizer column
 - Optional XMLTV URL or uploaded `.xml` / `.xml.gz`
 - Persistent SQLite channel catalog and lineup
 - Individual channel selection
+- Per-source Manual / Include All (Sync) automatic channel selection
 - Search, source filtering, and group filtering
 - Drag-and-drop master lineup ordering
 - Manual channel numbers
@@ -39,8 +126,8 @@ Existing v0.4.x SQLite databases can be reused. Extra playback/stabilizer column
 ## Install
 
 ```bash
-unzip iptv-merge-manager-v0.5.0-core.zip
-cd iptv-merge-manager-v0.5.0-core
+unzip iptv-merge-manager-v0.5.4.zip
+cd iptv-merge-manager-v0.5.4
 docker compose up -d --build
 ```
 
@@ -73,7 +160,18 @@ casaos/icon.svg
 GITHUB-CASAOS.md
 ```
 
-The GitHub Actions workflow builds both `linux/amd64` and `linux/arm64`.
+The GitHub Actions workflow first runs the full Core test suite on Python 3.12.
+Only after it passes does the workflow build and publish both `linux/amd64`
+and `linux/arm64` images.
+
+To run the same tests locally (Python 3.12 recommended):
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+```
+
+The development test dependencies are not installed in the production image.
 
 ## Data persistence
 
@@ -124,7 +222,7 @@ When a refresh fails, the application records the error but does not mark the ex
 
 When a refresh succeeds, channels missing from the new playlist are marked inactive. They are retained in SQLite so their historical lineup state is not immediately destroyed.
 
-New channels are imported as **not selected**. They will not silently appear in your master lineup.
+New channels in **Manual** sources are imported as not selected. Channels in **Include All (Sync)** sources are selected automatically after each successful refresh.
 
 ## Automatic numbering
 
