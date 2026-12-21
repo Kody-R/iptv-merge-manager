@@ -1,7 +1,37 @@
-# IPTV Merge Manager v0.5.4 Core
+# IPTV Merge Manager v0.5.5 Core
 
 A lean self-hosted Docker application focused on the original IPTV Merge Manager job: combine multiple IPTV M3U/M3U8 channel lists and optional XMLTV guides into one curated master lineup and guide.
 
+
+## v0.5.5 — Provider Lineup Synchronization
+
+Include All (Sync) now mirrors the **order of entries in the provider M3U**.
+The entire source block stays at its existing first selected position in the
+master lineup; newly added channels appear in their provider positions,
+existing channels can move, and removed channels disappear from the block.
+All visible selected channels across the enabled master lineup receive
+consecutive numbers from 1. Raw provider `tvg-chno` values are not used as
+master channel numbers.
+
+Example: A has channels 1–41 and B has 42–50. A adds a channel in position
+10; that channel receives 10, the rest of A shifts down, and B becomes 43–51.
+If A later removes a channel, the visible numbers compact again.
+
+- Source blocks retain their master block location; existing scattered
+  Include All entries are consolidated at the source's first selected position.
+- Manual sources retain their selected channels and relative order; their
+  visible channel numbers also become sequential when Include All sync runs.
+- Custom names, logos, groups, EPG IDs and channel database IDs are retained
+  for matched stable channel identities. A removed synced channel retains
+  its historical metadata, but no longer reserves its old number.
+- Custom number ranges/gaps are reset to consecutive numbers on Include All
+  sync. Pure Manual-only lineups are not automatically renumbered.
+- The v0.5.4 smart-check logic still skips unchanged M3U/XMLTV parsing and output
+  writes. Source order is persisted in an additive `provider_order` column.
+  On upgrade, M3U fingerprints are invalidated once so each source captures its
+  real provider order on its next successful refresh; XMLTV fingerprints remain.
+
+See [UPGRADE-v0.5.5.md](UPGRADE-v0.5.5.md). No data reset is required.
 
 ## v0.5.4 — Intelligent Refresh Optimization
 
@@ -51,7 +81,7 @@ existing GitHub repository, explicitly delete the four retired files listed in
 [UPGRADE-v0.5.3.md](UPGRADE-v0.5.3.md); uploading a new ZIP over an existing
 repository will not remove old files automatically.
 
-## v0.5.2 — Source-local Include All synchronization
+## v0.5.2 — Source-local Include All synchronization (historical; superseded by v0.5.5)
 
 Each playlist source can use **Manual** (default for existing sources) or **Include All (Sync)**.
 In Include All mode, every successfully refreshed channel is included in the master M3U.
@@ -126,8 +156,8 @@ Existing v0.4.x SQLite databases can be reused. Extra playback/stabilizer column
 ## Install
 
 ```bash
-unzip iptv-merge-manager-v0.5.4.zip
-cd iptv-merge-manager-v0.5.4
+unzip iptv-merge-manager-v0.5.5.zip
+cd iptv-merge-manager-v0.5.5
 docker compose up -d --build
 ```
 

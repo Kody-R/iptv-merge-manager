@@ -110,7 +110,7 @@ async def lifespan(app: FastAPI):
     scheduler.shutdown(wait=False)
 
 
-app = FastAPI(title='IPTV Merge Manager', version='0.5.4', lifespan=lifespan)
+app = FastAPI(title='IPTV Merge Manager', version='0.5.5', lifespan=lifespan)
 app.mount('/static', StaticFiles(directory=APP_DIR / 'static'), name='static')
 templates = Jinja2Templates(directory=APP_DIR / 'templates')
 
@@ -213,7 +213,7 @@ def index(request: Request):
 
 @app.get('/health')
 def health():
-    return {'status': 'ok', 'version': '0.5.4'}
+    return {'status': 'ok', 'version': '0.5.5'}
 
 
 @app.get('/api/status')
@@ -239,7 +239,7 @@ def status():
         unnumbered = c.execute('SELECT COUNT(*) FROM channels WHERE selected=1 AND is_active=1 AND channel_number IS NULL').fetchone()[0]
         last_peak = c.execute('SELECT peak_rss_kb FROM refresh_log WHERE peak_rss_kb IS NOT NULL ORDER BY id DESC LIMIT 1').fetchone()
     return {
-        'version': '0.5.4', 'timezone': TZ_NAME, 'refresh_hours': REFRESH_HOURS,
+        'version': '0.5.5', 'timezone': TZ_NAME, 'refresh_hours': REFRESH_HOURS,
         'source_count': source_count, 'active_channels': active, 'selected_channels': selected,
         'with_epg': with_epg, 'missing_epg': missing, 'group_count': groups, 'unnumbered': unnumbered,
         'logs': logs, 'resource_profile': profile, 'default_page_size': cfg['page_size'],
@@ -319,7 +319,7 @@ async def set_source_mode(sid: int, patch: SourceModePatch):
                 raise HTTPException(404, 'Source not found')
             c.execute('UPDATE sources SET selection_mode=? WHERE id=?', (patch.selection_mode, sid))
             if patch.selection_mode == 'all':
-                # Use the same source-local insertion rules as automatic refresh.
+                # Use the stored provider order and sequential master numbering.
                 sync_include_all(c, sid)
         output = await regenerate_outputs()
     return {'selection_mode': patch.selection_mode, 'output': output}

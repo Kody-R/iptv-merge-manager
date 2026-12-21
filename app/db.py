@@ -142,6 +142,13 @@ def init_db() -> None:
             if name not in cols:
                 conn.execute(f'ALTER TABLE channels ADD COLUMN {name} {ddl}')
 
+        # Record source-file order separately from the user's master sort order.
+        # Existing smart-refresh fingerprints predate this data: reprocess each
+        # playlist once after upgrade, but retain the independent XMLTV cache.
+        if 'provider_order' not in cols:
+            conn.execute('ALTER TABLE channels ADD COLUMN provider_order INTEGER')
+            conn.execute("DELETE FROM source_fingerprints WHERE feed='m3u'")
+
         source_cols = {r[1] for r in conn.execute('PRAGMA table_info(sources)').fetchall()}
         if 'selection_mode' not in source_cols:
             conn.execute("ALTER TABLE sources ADD COLUMN selection_mode TEXT NOT NULL DEFAULT 'manual' CHECK(selection_mode IN ('manual', 'all'))")
@@ -169,97 +176,88 @@ def init_db() -> None:
         conn.execute("INSERT OR IGNORE INTO app_settings(key,value) VALUES('history_limit','10')")
 
 
-def sync_include_all(conn: sqlite3.Connection, source_id: int) -> tuple[int, int]:
-    """Include active channels at the end of their source's existing lineup block.
+def source_block_anchor(conn: sqlite3.Connection, source_id: int) -> tuple[int, int]:
+    """Keep an existing source at its first selected position, or append a new block."""
+    row = conn.execute(
+        """SELECT sort_order,id FROM channels WHERE source_id=? AND selected=1 AND is_active=1
+           ORDER BY sort_order,id LIMIT 1""", (source_id,),
+    ).fetchone()
+    if row:
+        return row['sort_order'], row['id']
+    order = conn.execute('SELECT COALESCE(MAX(sort_order),0) FROM channels WHERE selected=1').fetchone()[0]
+    return order + 10, 0
 
-    The caller owns the write transaction. Inactive selected channels keep their
-    positions and reserve their numbers so they can return without colliding.
-    Existing relative ordering, custom numbers below the insertion point, and
-    gaps are preserved. A source without any selected channels starts at the end.
+
+def sync_include_all(conn: sqlite3.Connection, source_id: int,
+                     anchor: tuple[int, int] | None = None) -> tuple[int, int]:
+    """Replace a source's visible block in provider order; compact master numbers.
+
+    Other sources keep their relative order and selections, even if some are
+    temporarily inactive. Only visible selected channels consume channel
+    numbers. Provider ordinals are stored independently of master positions.
+    The caller owns the write transaction; unchanged lineups do not update rows.
     """
-    included = conn.execute(
-        'SELECT COUNT(*) FROM channels WHERE source_id=? AND selected=0 AND is_active=1',
-        (source_id,),
-    ).fetchone()[0]
-    if included:
-        # Re-select previously numbered channels in place rather than treating
-        # a temporary manual exclusion as a brand-new channel.
-        restored = conn.execute(
-            """UPDATE channels SET selected=1
-               WHERE source_id=? AND selected=0 AND is_active=1 AND channel_number IS NOT NULL""",
-            (source_id,),
-        ).rowcount
-    else:
-        restored = 0
-    pending_count = included - restored
-    if pending_count:
-        anchor = conn.execute(
-            """SELECT sort_order,id FROM channels WHERE source_id=? AND selected=1
-               ORDER BY sort_order DESC,id DESC LIMIT 1""",
-            (source_id,),
-        ).fetchone()
-        if anchor:
-            order = anchor['sort_order']
-            # A manual reorder can leave tied sort orders. Move the rows after
-            # the anchor in (sort_order, id) order, making room even for ties.
-            conn.execute(
-                """UPDATE channels
-                   SET sort_order=sort_order+?+CASE WHEN sort_order=? THEN 10 ELSE 0 END
-                   WHERE (sort_order>? OR (sort_order=? AND id>?))
-                     AND NOT (source_id=? AND selected=0 AND is_active=1)""",
-                (pending_count*10, order, order, order, anchor['id'], source_id),
-            )
-        else:
-            order = conn.execute(
-                '''SELECT COALESCE(MAX(sort_order),0) FROM channels
-                   WHERE NOT (source_id=? AND selected=0 AND is_active=1)''',
-                (source_id,),
-            ).fetchone()[0]
+    anchor = anchor if anchor is not None else source_block_anchor(conn, source_id)
+    included, numbered = conn.execute(
+        """SELECT COUNT(CASE WHEN selected=0 THEN 1 END),
+                  COUNT(CASE WHEN channel_number IS NULL THEN 1 END)
+           FROM channels WHERE source_id=? AND is_active=1""", (source_id,),
+    ).fetchone()
 
-        # Materialize only IDs and row positions in SQLite (disk-backed temp
-        # storage); never load the full playlist or metadata into Python.
-        conn.execute(
-            """WITH pending AS MATERIALIZED (
-                   SELECT id, ROW_NUMBER() OVER (ORDER BY sort_order,id) AS pos
-                   FROM channels WHERE source_id=? AND selected=0 AND is_active=1
+    # Place every active member of this source at the same block key, ordered
+    # by the latest M3U sequence. Retain the existing ordering of every other
+    # selected row. Inactive Manual/disabled rows may retain sort positions but are
+    # excluded from the running visible channel count. For pre-migration
+    # catalogs, use stored master order until the next successful M3U refresh.
+    conn.execute(
+        """WITH ordered AS MATERIALIZED (
+               SELECT c.id,
+                      CASE WHEN c.source_id=:sid THEN :anchor_order ELSE c.sort_order END AS block_order,
+                      CASE WHEN c.source_id=:sid THEN :anchor_id ELSE c.id END AS block_id,
+                      CASE WHEN c.source_id=:sid THEN COALESCE(c.provider_order,c.sort_order) ELSE 0 END AS provider_pos,
+                      CASE WHEN c.source_id=:sid THEN c.sort_order ELSE 0 END AS old_pos,
+                      CASE WHEN c.is_active=1 AND s.enabled=1 THEN 1 ELSE 0 END AS visible
+               FROM channels c JOIN sources s ON s.id=c.source_id
+               WHERE (c.source_id=:sid AND c.is_active=1)
+                  OR (c.source_id<>:sid AND c.selected=1 AND (c.is_active=1 OR s.selection_mode='manual'))
+           ), ranked AS MATERIALIZED (
+               SELECT id,visible,
+                      ROW_NUMBER() OVER lineup AS pos,
+                      SUM(visible) OVER lineup AS number
+               FROM ordered
+               WINDOW lineup AS (
+                   ORDER BY block_order,block_id,provider_pos,old_pos,id
+                   ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
                )
-               UPDATE channels SET selected=1,
-                   sort_order=?+10*(SELECT pos FROM pending WHERE pending.id=channels.id)
-               WHERE id IN (SELECT id FROM pending)""",
-            (source_id, order),
-        )
-
-    numbered = conn.execute(
-        """SELECT COUNT(*) FROM channels
-           WHERE source_id=? AND selected=1 AND is_active=1 AND channel_number IS NULL""",
-        (source_id,),
-    ).fetchone()[0]
-    if numbered:
-        last_number = conn.execute(
-            'SELECT MAX(channel_number) FROM channels WHERE source_id=? AND selected=1',
-            (source_id,),
-        ).fetchone()[0]
-        if last_number is None:
-            last_number = conn.execute('SELECT COALESCE(MAX(channel_number),0) FROM channels').fetchone()[0]
-        last_number = max(0, last_number)
-
-        # Reserve the new consecutive numbers by shifting all assignments at
-        # or above the insertion point, including inactive/disabled channels.
-        conn.execute(
-            'UPDATE channels SET channel_number=channel_number+? WHERE channel_number>?',
-            (numbered, last_number),
-        )
-        conn.execute(
-            """WITH pending AS MATERIALIZED (
-                   SELECT id, ROW_NUMBER() OVER (ORDER BY sort_order,id) AS pos
-                   FROM channels
-                   WHERE source_id=? AND selected=1 AND is_active=1 AND channel_number IS NULL
-               )
-               UPDATE channels SET channel_number=?+(SELECT pos FROM pending WHERE pending.id=channels.id)
-               WHERE id IN (SELECT id FROM pending)""",
-            (source_id, last_number),
-        )
+           )
+           UPDATE channels
+           SET selected=1,sort_order=ranked.pos*10,
+               channel_number=CASE WHEN ranked.visible=1 THEN ranked.number ELSE channels.channel_number END
+           FROM ranked WHERE channels.id=ranked.id
+             AND (channels.selected<>1 OR channels.sort_order<>ranked.pos*10
+                  OR (ranked.visible=1 AND channels.channel_number IS NOT ranked.number))""",
+        {'sid':source_id, 'anchor_order':anchor[0], 'anchor_id':anchor[1]},
+    )
+    # Inactive synced channels retain metadata and identity, but do not reserve
+    # numbers. If they return, the provider determines their new position.
+    conn.execute(
+        """UPDATE channels SET channel_number=NULL
+           WHERE source_id=? AND is_active=0 AND channel_number IS NOT NULL""", (source_id,),
+    )
     return included, numbered
+
+
+def renumber_visible_master(conn: sqlite3.Connection) -> None:
+    """Compact visible master numbers without changing any selected row's order."""
+    conn.execute(
+        """WITH ranked AS MATERIALIZED (
+               SELECT c.id,ROW_NUMBER() OVER (ORDER BY c.sort_order,c.id) AS number
+               FROM channels c JOIN sources s ON s.id=c.source_id
+               WHERE c.selected=1 AND c.is_active=1 AND s.enabled=1
+           )
+           UPDATE channels SET channel_number=ranked.number FROM ranked
+           WHERE channels.id=ranked.id AND channels.channel_number IS NOT ranked.number"""
+    )
 
 
 def get_setting(key: str, default: str) -> str:

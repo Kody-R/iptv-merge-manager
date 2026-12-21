@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.5 — Provider Lineup Synchronization
+
+- Mirror the latest provider M3U ordering within each Include All source block instead of appending new channels.
+- Number the visible master lineup consecutively from 1, shifting following sources on insertions/removals.
+- Store provider order independently of master order; invalidate only existing M3U fingerprints once during additive migration.
+- Keep Manual source channel selections and relative order; compact their numbers when combined with Include All synchronization.
+- Retain historical channel metadata and stable IDs; removed synced channels no longer reserve numbers.
+- Preserve smart refresh and independent EPG/output fingerprints. Report changed provider positions in the refresh log.
+
 ## v0.5.4 — Intelligent Refresh Optimization
 
 - Independently fingerprint M3U and decoded XMLTV feeds using streamed SHA-256.

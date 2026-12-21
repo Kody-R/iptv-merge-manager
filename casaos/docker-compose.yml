@@ -2,7 +2,7 @@ name: iptv-merge-manager
 
 services:
   iptv-merge-manager:
-    image: ghcr.io/YOUR_GITHUB_USERNAME/iptv-merge-manager:0.5.4
+    image: ghcr.io/YOUR_GITHUB_USERNAME/iptv-merge-manager:0.5.5
     container_name: iptv-merge-manager
     restart: unless-stopped
     ports:
@@ -35,7 +35,7 @@ x-casaos:
   architectures:
     - amd64
     - arm64
-  version: "0.5.4"
+  version: "0.5.5"
   update_at: "2026-12-18"
   release_notes:
-    en_US: v0.5.4 skips unchanged M3U and XMLTV processing and master output writes; supports conditional downloads and a force refresh.
+    en_US: v0.5.5 mirrors Include All source order and compacts master channel numbers while retaining smart refresh.

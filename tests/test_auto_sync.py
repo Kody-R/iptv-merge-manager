@@ -1,4 +1,4 @@
-"""Offline integration tests for v0.5.3 source-sync behavior and disk-backed outputs."""
+"""Offline integration tests for v0.5.5 provider-order sync behavior and disk-backed outputs."""
 from __future__ import annotations
 
 import asyncio
@@ -75,15 +75,16 @@ def test_dynamic_sync_outputs_and_returns(installed):
     assert result['auto_numbered'] == 1
     auto = get_channels(db,sid)
     assert not auto['bravo']['is_active']
-    assert auto['bravo']['channel_number'] == 2
+    assert auto['bravo']['channel_number'] is None
     assert auto['charlie']['channel_number'] == 3
-    assert auto['alpha']['channel_number'] == 99
+    assert auto['alpha']['channel_number'] == 2
     assert auto['alpha']['custom_name'] == 'Custom Alpha'
-    assert auto['delta']['selected'] == 1 and auto['delta']['channel_number'] == 100
+    assert auto['delta']['selected'] == 1 and auto['delta']['channel_number'] == 4
     generated = iptv.generate_outputs()
     assert generated['m3u_channels'] == 4  # 3 dynamic + 1 curated
     master = (td/'output'/'master.m3u').read_text()
     assert 'Custom Alpha' in master and 'man1' in master
+    assert get_channels(db,mid)['man1']['channel_number']==1
     assert 'bravo' not in master and 'man2' not in master
     xmlpath = td/'output'/'master.xml'
     xml = etree.parse(str(xmlpath))
@@ -94,7 +95,7 @@ def test_dynamic_sync_outputs_and_returns(installed):
     epg.write_text(guide(['alpha','bravo','charlie','delta']))
     asyncio.run(iptv.refresh_source(sid))
     assert get_channels(db, sid)['bravo']['is_active'] == 1
-    assert get_channels(db, sid)['bravo']['channel_number'] == 2
+    assert get_channels(db, sid)['bravo']['channel_number'] == 3
 
 
 def test_manual_source_new_channel_remains_unselected(installed):
@@ -245,16 +246,15 @@ def test_multiple_additions_middle_playlist_and_manual_tail(installed):
         asyncio.run(iptv.refresh_source(sid))
     with db.connect() as conn:
         conn.execute("UPDATE channels SET selected=1,channel_number=CASE tvg_id WHEN 'c1' THEN 5 ELSE 6 END WHERE source_id=?", (c,))
-    # Add multiple channels to B in a different provider order; new channels
-    # append in provider discovery order without reordering existing channels.
+    # Multiple additions and reordering use the exact updated provider sequence.
     sb.write_text(playlist(['b3','b2','b4','b1']))
     eb.write_text(guide(['b1','b2','b3','b4']))
     assert asyncio.run(iptv.refresh_source(b))['auto_numbered'] == 2
-    assert master_lineup(db, iptv, td) == list(zip(['a1','a2','b1','b2','b3','b4','c1','c2'],range(1,9)))
+    assert master_lineup(db, iptv, td) == list(zip(['a1','a2','b3','b2','b4','b1','c1','c2'],range(1,9)))
     sa.write_text(playlist(['a1','a2','a3','a4']))
     ea.write_text(guide(['a1','a2','a3','a4']))
     asyncio.run(iptv.refresh_source(a))
-    assert master_lineup(db, iptv, td) == list(zip(['a1','a2','a3','a4','b1','b2','b3','b4','c1','c2'],range(1,11)))
+    assert master_lineup(db, iptv, td) == list(zip(['a1','a2','a3','a4','b3','b2','b4','b1','c1','c2'],range(1,11)))
     sc.write_text(playlist(['c1','c2','c3']))
     ec.write_text(guide(['c1','c2','c3']))
     asyncio.run(iptv.refresh_source(c))
@@ -262,7 +262,7 @@ def test_multiple_additions_middle_playlist_and_manual_tail(installed):
     assert get_channels(db,c)['c3']['channel_number'] is None
 
 
-def test_inactive_reserved_number_is_shifted_and_channel_can_return(installed):
+def test_removed_number_compacts_and_channel_can_return(installed):
     db, iptv, td = installed
     a, sa, ea = create_source(db, td, 'A', ['a1','a2'], mode='all')
     b, sb, eb = create_source(db, td, 'B', ['b1','b2'], mode='all')
@@ -271,20 +271,24 @@ def test_inactive_reserved_number_is_shifted_and_channel_can_return(installed):
     sb.write_text(playlist(['b2']))
     eb.write_text(guide(['b2']))
     asyncio.run(iptv.refresh_source(b))
-    assert get_channels(db,b)['b1']['channel_number'] == 3
+    assert get_channels(db,b)['b1']['channel_number'] is None
     sa.write_text(playlist(['a1','a2','a3']))
     ea.write_text(guide(['a1','a2','a3']))
     asyncio.run(iptv.refresh_source(a))
-    assert master_lineup(db, iptv, td) == [('a1',1),('a2',2),('a3',3),('b2',5)]
+    assert master_lineup(db, iptv, td) == [('a1',1),('a2',2),('a3',3),('b2',4)]
     assert not get_channels(db,b)['b1']['is_active']
-    assert get_channels(db,b)['b1']['channel_number'] == 4
+    assert get_channels(db,b)['b1']['channel_number'] is None
+    before=[get_channels(db,sid) for sid in (a,b)]
+    for sid in (b,a,b,a):
+        assert asyncio.run(iptv.refresh_source(sid))['feeds_skipped']==2
+    assert [get_channels(db,sid) for sid in (a,b)]==before
     sb.write_text(playlist(['b1','b2']))
     eb.write_text(guide(['b1','b2']))
     asyncio.run(iptv.refresh_source(b))
     assert master_lineup(db, iptv, td) == [('a1',1),('a2',2),('a3',3),('b1',4),('b2',5)]
 
 
-def test_tied_sort_orders_custom_numbers_and_gaps(installed):
+def test_tied_sort_orders_and_custom_numbers_compact(installed):
     db, iptv, td = installed
     a, sa, ea = create_source(db, td, 'A', ['a1','a2'], mode='all')
     b, sb, eb = create_source(db, td, 'B', ['b1','b2'], mode='all')
@@ -296,7 +300,7 @@ def test_tied_sort_orders_custom_numbers_and_gaps(installed):
     sa.write_text(playlist(['a1','a2','a3']))
     ea.write_text(guide(['a1','a2','a3']))
     asyncio.run(iptv.refresh_source(a))
-    assert master_lineup(db, iptv, td) == [('a1',100),('a2',110),('a3',111),('b1',201),('b2',211)]
+    assert master_lineup(db, iptv, td) == [('a1',1),('a2',2),('a3',3),('b1',4),('b2',5)]
 
 
 def test_including_existing_manual_source_fills_its_block(installed):
@@ -342,3 +346,138 @@ def test_worker_refresh_and_generate_with_persistent_database(installed):
     assert master.index('tvg-id="a3"') < master.index('tvg-id="b1"')
     assert 'tvg-id="a3" tvg-name="a3" group-title="Sports" tvg-chno="3"' in master
     assert 'tvg-id="b1" tvg-name="b1" group-title="Sports" tvg-chno="4"' in master
+
+
+def test_provider_middle_insertion_41_plus_9_and_ignored_provider_numbers(installed):
+    db, iptv, td = installed
+    a_names=[f'a{i}' for i in range(1,42)]
+    b_names=[f'b{i}' for i in range(1,10)]
+    a, sa, ea=create_source(db,td,'A',a_names,mode='all')
+    b, sb, eb=create_source(db,td,'B',b_names,mode='all')
+    for sid in (a,b): asyncio.run(iptv.refresh_source(sid))
+    original=get_channels(db,a)
+    with db.connect() as c:
+        c.execute("UPDATE channels SET custom_name='Custom 10',custom_logo='https://example.test/logo',custom_tvg_id='custom-a10' WHERE id=?", (original['a10']['id'],))
+    a_names.insert(9,'new')
+    raw=playlist(a_names)
+    # Provider chno values intentionally unrelated to sequential master.
+    lines=raw.splitlines()
+    provider_no=100
+    for i,line in enumerate(lines):
+        if line.startswith('#EXTINF'):
+            lines[i]=line.replace('#EXTINF:-1 ',f'#EXTINF:-1 tvg-chno="{provider_no}" ',1)
+            provider_no+=5
+    sa.write_text('\n'.join(lines)+'\n')
+    asyncio.run(iptv.refresh_source(a))
+    # Master TVG-ID is overridden for one row, so read actual source ID and
+    # emitted number separately in the lineup to verify all channels.
+    with db.connect() as c:
+        active=[(r['tvg_id'],r['channel_number']) for r in c.execute(
+            """SELECT c.tvg_id,c.channel_number FROM channels c JOIN sources s ON s.id=c.source_id
+               WHERE c.selected=1 AND c.is_active=1 AND s.enabled=1 ORDER BY c.sort_order,c.id""")]
+    assert active==list(zip(a_names+b_names,range(1,52)))
+    updated=get_channels(db,a)
+    assert updated['a10']['id']==original['a10']['id']
+    assert updated['a10']['custom_name']=='Custom 10'
+    assert updated['a10']['custom_logo']=='https://example.test/logo'
+    assert updated['a10']['custom_tvg_id']=='custom-a10'
+    iptv.generate_outputs(smart=True)
+    master=(td/'output'/'master.m3u').read_text()
+    assert 'tvg-id="new" tvg-name="new" group-title="Sports" tvg-chno="10"' in master
+    assert 'tvg-id="b1" tvg-name="b1" group-title="Sports" tvg-chno="43"' in master
+    assert 'tvg-chno="100"' not in master
+
+
+def test_pure_provider_reorder_only_updates_m3u(installed):
+    db, iptv, td=installed
+    a, sa, ea=create_source(db,td,'A',['a1','a2','a3'],mode='all')
+    b, sb, eb=create_source(db,td,'B',['b1','b2'],mode='all')
+    for sid in (a,b): asyncio.run(iptv.refresh_source(sid))
+    first=iptv.generate_outputs(smart=True)
+    xml_stamp=(td/'output'/'master.xml').stat().st_mtime_ns
+    original=get_channels(db,a)
+    sa.write_text(playlist(['a3','a1','a2']))
+    r=asyncio.run(iptv.refresh_source(a))
+    assert r['m3u_state']=='updated' and r['xml_state']=='unchanged'
+    assert r['new']==r['removed']==r['changed']==0
+    assert r['provider_positions_changed']==3
+    result=iptv.generate_outputs(smart=True)
+    assert (result['m3u_state'],result['xml_state'])==('regenerated','skipped')
+    assert (td/'output'/'master.xml').stat().st_mtime_ns==xml_stamp
+    assert master_lineup(db,iptv,td)==[('a3',1),('a1',2),('a2',3),('b1',4),('b2',5)]
+    assert {k:v['id'] for k,v in get_channels(db,a).items()}=={k:v['id'] for k,v in original.items()}
+    # Repeated successful smart refresh must be idempotent.
+    r=asyncio.run(iptv.refresh_source(a))
+    assert r['feeds_skipped']==2
+    assert iptv.generate_outputs(smart=True)['m3u_state']=='skipped'
+
+
+def test_v054_fingerprint_migration_refreshes_provider_order_once(installed):
+    db, iptv, td=installed
+    a, sa, ea=create_source(db,td,'A',['a3','a1','a2'],mode='all')
+    b, sb, eb=create_source(db,td,'B',['b1','b2'],mode='all')
+    for sid in (a,b): asyncio.run(iptv.refresh_source(sid))
+    # Simulate the pre-v0.5.5 layout and existing trusted v0.5.4 feed hashes.
+    with db.connect() as c:
+        c.execute('ALTER TABLE channels DROP COLUMN provider_order')
+        c.execute("UPDATE channels SET sort_order=CASE tvg_id WHEN 'a1' THEN 10 WHEN 'a2' THEN 20 WHEN 'b1' THEN 30 WHEN 'b2' THEN 40 ELSE 50 END")
+        c.execute("UPDATE channels SET channel_number=sort_order/10")
+        assert c.execute('SELECT COUNT(*) FROM source_fingerprints').fetchone()[0]==4
+    db.init_db(); db.init_db()
+    with db.connect() as c:
+        assert c.execute("SELECT COUNT(*) FROM source_fingerprints WHERE feed='m3u'").fetchone()[0]==0
+        assert c.execute("SELECT COUNT(*) FROM source_fingerprints WHERE feed='xml'").fetchone()[0]==2
+    r=asyncio.run(iptv.refresh_source(a))
+    assert (r['m3u_state'],r['xml_state'])==('updated','unchanged')
+    assert master_lineup(db,iptv,td)==[('a3',1),('a1',2),('a2',3),('b1',4),('b2',5)]
+    r=asyncio.run(iptv.refresh_source(a))
+    assert r['feeds_skipped']==2
+
+
+def test_manual_order_only_used_when_switching_to_include_all(installed):
+    db, iptv, td=installed
+    a, sa, ea=create_source(db,td,'A',['a1','a2','a3'],mode='manual')
+    b, sb, eb=create_source(db,td,'B',['b1','b2'],mode='all')
+    asyncio.run(iptv.refresh_source(a))
+    with db.connect() as c:
+        c.execute("UPDATE channels SET selected=1,sort_order=CASE tvg_id WHEN 'a2' THEN 10 ELSE 20 END WHERE tvg_id IN ('a1','a2')")
+    asyncio.run(iptv.refresh_source(b))
+    assert master_lineup(db,iptv,td)==[('a2',1),('a1',2),('b1',3),('b2',4)]
+    sa.write_text(playlist(['a3','a1','a2']))
+    asyncio.run(iptv.refresh_source(a))
+    assert master_lineup(db,iptv,td)==[('a2',1),('a1',2),('b1',3),('b2',4)]
+    with db.connect() as c:
+        c.execute("UPDATE sources SET selection_mode='all' WHERE id=?",(a,))
+        db.sync_include_all(c,a)
+    assert master_lineup(db,iptv,td)==[('a3',1),('a1',2),('a2',3),('b1',4),('b2',5)]
+
+
+def test_manual_selected_channel_disappears_and_returns_with_auto_lineup(installed):
+    db,iptv,td=installed
+    a,sa,ea=create_source(db,td,'A',['a1','a2'],mode='all')
+    b,sb,eb=create_source(db,td,'B',['b1','b2'],mode='manual')
+    asyncio.run(iptv.refresh_source(a)); asyncio.run(iptv.refresh_source(b))
+    with db.connect() as c:
+        c.execute("UPDATE channels SET selected=1,channel_number=CASE tvg_id WHEN 'b1' THEN 3 ELSE 4 END WHERE source_id=?",(b,))
+    sb.write_text(playlist(['b2']))
+    asyncio.run(iptv.refresh_source(b))
+    assert master_lineup(db,iptv,td)==[('a1',1),('a2',2),('b2',3)]
+    sa.write_text(playlist(['a1','new','a2']))
+    asyncio.run(iptv.refresh_source(a))
+    assert master_lineup(db,iptv,td)==[('a1',1),('new',2),('a2',3),('b2',4)]
+    sb.write_text(playlist(['b2','b1']))
+    asyncio.run(iptv.refresh_source(b))
+    assert master_lineup(db,iptv,td)==[('a1',1),('new',2),('a2',3),('b1',4),('b2',5)]
+
+
+def test_full_block_replacement_uses_original_anchor(installed):
+    db,iptv,td=installed
+    a,sa,ea=create_source(db,td,'A',['a1','a2'],mode='all')
+    b,sb,eb=create_source(db,td,'B',['b1','b2'],mode='all')
+    c,sc,ec=create_source(db,td,'C',['c1','c2'],mode='all')
+    for sid in (a,b,c): asyncio.run(iptv.refresh_source(sid))
+    sb.write_text(playlist(['replacement2','replacement1']))
+    eb.write_text(guide(['replacement2','replacement1']))
+    r=asyncio.run(iptv.refresh_source(b))
+    assert (r['new'],r['removed'])==(2,2)
+    assert master_lineup(db,iptv,td)==[('a1',1),('a2',2),('replacement2',3),('replacement1',4),('c1',5),('c2',6)]

@@ -53,10 +53,10 @@ def test_fresh_startup_core_routes_and_outputs(core):
     with TestClient(main.app) as client:
         health = client.get('/health')
         assert health.status_code == 200
-        assert health.json() == {'status': 'ok', 'version': '0.5.4'}
+        assert health.json() == {'status': 'ok', 'version': '0.5.5'}
         dashboard = client.get('/')
         assert dashboard.status_code == 200
-        assert 'v0.5.4 Core' in dashboard.text
+        assert 'v0.5.5 Core' in dashboard.text
         status = client.get('/api/status').json()
         assert status['source_count'] == 0
         assert status['selected_channels'] == 0
@@ -146,7 +146,7 @@ def test_generator_uses_stored_stream_url_even_with_legacy_columns(legacy):
         assert response.json()['output']['m3u_channels'] == 2
         with db.connect() as c:
             rows = c.execute('SELECT tvg_id,channel_number FROM channels WHERE source_id=? ORDER BY sort_order,id', (sid,)).fetchall()
-            assert [tuple(r) for r in rows] == [('test',15),('new',16)]
+            assert [tuple(r) for r in rows] == [('test',1),('new',2)]
         out = client.get('/output/master.m3u').text
         assert 'https://example.test/live.m3u8' in out
         assert 'https://example.test/new.m3u8' in out

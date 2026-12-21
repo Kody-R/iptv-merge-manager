@@ -56,7 +56,7 @@ def _copy_and_hash(source, destination: Path) -> tuple[str, int]:
 
 
 async def _download(url: str, destination: Path, validators: dict[str, str]) -> tuple[int, str | None, str | None, str, int]:
-    headers = {'User-Agent': 'IPTV-Merge-Manager/0.5.4', **validators}
+    headers = {'User-Agent': 'IPTV-Merge-Manager/0.5.5', **validators}
     timeout = httpx.Timeout(90.0, connect=20.0)
     async with httpx.AsyncClient(follow_redirects=True, timeout=timeout, headers=headers) as client:
         async with client.stream('GET', url) as response:

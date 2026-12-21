@@ -13,7 +13,7 @@ from typing import Iterator
 import json
 from lxml import etree
 
-from .db import connect, get_setting, sync_include_all
+from .db import connect, get_setting, sync_include_all, source_block_anchor, renumber_visible_master
 from .fingerprints import stage_feed, remember_feed, file_identity, verify_unchanged
 
 DATA_DIR = Path(os.getenv('IPTVMM_DATA_DIR', '/app/data'))
@@ -185,7 +185,7 @@ async def refresh_source(source_id: int, force: bool = False) -> dict:
 
         count, epg_count = m3u.item_count, xml.item_count if xml else 0
         now = utc_now()
-        new_count = changed_count = removed_count = auto_included = auto_numbered = 0
+        new_count = changed_count = removed_count = auto_included = auto_numbered = provider_positions_changed = 0
         with connect() as conn:
             conn.execute('BEGIN IMMEDIATE')
             # The mode is read from the current database, so a user edit in the
@@ -193,35 +193,46 @@ async def refresh_source(source_id: int, force: bool = False) -> dict:
             current = conn.execute('SELECT * FROM sources WHERE id=?', (source_id,)).fetchone()
             if not current or not current['enabled'] or any(current[k] != source[k] for k in ('m3u_kind','m3u_value','xml_kind','xml_value')):
                 raise ValueError('Source configuration changed during refresh; retry refresh')
+            # Capture the block position before any channels are removed or
+            # reactivated, including a refresh replacing the whole source.
+            anchor = source_block_anchor(conn, source_id) if current['selection_mode'] == 'all' else None
+            manual_visible_changed = False
             if m3u.process:
                 conn.execute('CREATE TEMP TABLE seen_keys(stable_key TEXT PRIMARY KEY) WITHOUT ROWID')
                 max_order = conn.execute('SELECT COALESCE(MAX(sort_order),0) FROM channels').fetchone()[0]
-                for item in iter_m3u(m3u_candidate):
+                for provider_pos, item in enumerate(iter_m3u(m3u_candidate), 1):
                     key = item['stable_key']
-                    conn.execute('INSERT OR IGNORE INTO seen_keys(stable_key) VALUES(?)', (key,))
+                    if not conn.execute('INSERT OR IGNORE INTO seen_keys(stable_key) VALUES(?)', (key,)).rowcount:
+                        continue
                     old = conn.execute(
-                        'SELECT id,tvg_id,name,group_title,logo,stream_url FROM channels WHERE source_id=? AND stable_key=?',
+                        'SELECT id,tvg_id,name,group_title,logo,stream_url,selected,is_active,provider_order FROM channels WHERE source_id=? AND stable_key=?',
                         (source_id, key),
                     ).fetchone()
                     if old:
                         changed = any((old[field] or '') != (item.get(field) or '') for field in ('tvg_id','name','group_title','logo','stream_url'))
                         changed_count += int(changed)
+                        provider_positions_changed += int(old['provider_order'] is not None and old['provider_order'] != provider_pos)
+                        manual_visible_changed |= bool(old['selected'] and not old['is_active'])
                         conn.execute(
-                            'UPDATE channels SET tvg_id=?,name=?,group_title=?,logo=?,stream_url=?,is_active=1,last_seen=? WHERE id=?',
-                            (item.get('tvg_id'), item['name'], item.get('group_title'), item.get('logo'), item['stream_url'], now, old['id']),
+                            'UPDATE channels SET tvg_id=?,name=?,group_title=?,logo=?,stream_url=?,provider_order=?,is_active=1,last_seen=? WHERE id=?',
+                            (item.get('tvg_id'), item['name'], item.get('group_title'), item.get('logo'), item['stream_url'], provider_pos, now, old['id']),
                         )
                     else:
                         max_order += 10
                         new_count += 1
                         conn.execute(
-                            '''INSERT INTO channels(source_id,stable_key,tvg_id,name,group_title,logo,stream_url,selected,sort_order,channel_number,is_active,last_seen)
-                               VALUES(?,?,?,?,?,?,?,?,?,?,1,?)''',
-                            (source_id,key,item.get('tvg_id'),item['name'],item.get('group_title'),item.get('logo'),item['stream_url'],0,max_order,None,now),
+                            '''INSERT INTO channels(source_id,stable_key,tvg_id,name,group_title,logo,stream_url,selected,sort_order,channel_number,provider_order,is_active,last_seen)
+                               VALUES(?,?,?,?,?,?,?,?,?,?,?,1,?)''',
+                            (source_id,key,item.get('tvg_id'),item['name'],item.get('group_title'),item.get('logo'),item['stream_url'],0,max_order,None,provider_pos,now),
                         )
                 removed_count = conn.execute(
                     '''SELECT COUNT(*) FROM channels WHERE source_id=? AND is_active=1
                        AND stable_key NOT IN (SELECT stable_key FROM seen_keys)''', (source_id,)
                 ).fetchone()[0]
+                manual_visible_changed |= bool(conn.execute(
+                    '''SELECT EXISTS(SELECT 1 FROM channels WHERE source_id=? AND selected=1 AND is_active=1
+                       AND stable_key NOT IN (SELECT stable_key FROM seen_keys))''', (source_id,),
+                ).fetchone()[0])
                 conn.execute(
                     '''UPDATE channels SET is_active=0 WHERE source_id=? AND is_active=1
                        AND stable_key NOT IN (SELECT stable_key FROM seen_keys)''', (source_id,)
@@ -229,7 +240,14 @@ async def refresh_source(source_id: int, force: bool = False) -> dict:
             # Include All must still enforce inclusion/numbering even when the
             # provider file is byte-identical (e.g. user unchecked a channel).
             if current['selection_mode'] == 'all':
-                auto_included, auto_numbered = sync_include_all(conn, source_id)
+                auto_included, auto_numbered = sync_include_all(conn, source_id, anchor)
+            elif manual_visible_changed and conn.execute(
+                "SELECT 1 FROM sources WHERE enabled=1 AND selection_mode='all' LIMIT 1"
+            ).fetchone():
+                # Manual sources keep their order/selection. In a combined
+                # Include All lineup, a selected channel disappearing/returning
+                # must not leave a gap or duplicate master number.
+                renumber_visible_master(conn)
 
             if xml and xml.process:
                 _rebuild_epg_index(conn, source_id, xml_candidate)
@@ -260,7 +278,7 @@ async def refresh_source(source_id: int, force: bool = False) -> dict:
             downloaded = m3u.downloaded_bytes + (xml.downloaded_bytes if xml else 0)
             message = (f'M3U {labels[m3u.state]}; XMLTV {labels[xml_state]}; '
                        f'{count} channels; {new_count} new; {removed_count} removed; '
-                       f'{changed_count} changed; {epg_count} EPG channels; '
+                       f'{changed_count} changed; {provider_positions_changed} provider positions changed; {epg_count} EPG channels; '
                        f'{auto_included} auto-included; {auto_numbered} auto-numbered; '
                        f'{skipped} feed(s) skipped; {downloaded:,} downloaded bytes')
             conn.execute("""UPDATE sources SET last_status='OK',last_refresh=?,last_error=NULL,channel_count=?,
@@ -272,7 +290,7 @@ async def refresh_source(source_id: int, force: bool = False) -> dict:
         _trim_history()
         gc.collect()
         return {'source_id':source_id,'status':'ok','channel_count':count,'new':new_count,
-                'removed':removed_count,'changed':changed_count,'epg_channels':epg_count,
+                'removed':removed_count,'changed':changed_count,'provider_positions_changed':provider_positions_changed,'epg_channels':epg_count,
                 'auto_included':auto_included,'auto_numbered':auto_numbered,
                 'm3u_state':m3u.state,'xml_state':xml_state,'feeds_skipped':skipped,
                 'downloaded_bytes':downloaded,'forced':force}
@@ -343,7 +361,7 @@ def generate_master_xml() -> tuple[int, int]:
 
     with etree.xmlfile(str(tmp), encoding='utf-8') as xf:
         xf.write_declaration()
-        with xf.element('tv', {'generator-info-name': 'IPTV Merge Manager v0.5.4'}):
+        with xf.element('tv', {'generator-info-name': 'IPTV Merge Manager v0.5.5'}):
             for tag in ('channel', 'programme'):
                 with connect() as conn:
                     source_ids = [r['source_id'] for r in conn.execute(
@@ -391,7 +409,7 @@ def _field_hash(hasher, value):
 def _output_input_digest(artifact: str) -> str:
     """Hash only inputs that can affect each master artifact, not entire guides."""
     sha = hashlib.sha256()
-    _field_hash(sha, ['0.5.4', artifact])
+    _field_hash(sha, ['0.5.5', artifact])
     with connect() as conn:
         if artifact == 'm3u':
             for row in conn.execute(
